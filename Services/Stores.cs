@@ -14,8 +14,12 @@ public class ConversationStore
 
     public ConversationStore(IOptions<BotOptions> opt) => _maxTurns = opt.Value.MaxHistoryTurns;
 
-    public Conversation Get(string userId) => _byUser.GetOrAdd(userId, _ => new Conversation());
-    public void Reset(string userId) => _byUser.TryRemove(userId, out _);
+    /// <summary>Conversations are keyed by channel + id, so a web session can never read or reset a WhatsApp
+    /// patient's conversation by sending their phone number as its sessionId.</summary>
+    private static string Key(string channel, string userId) => $"{channel}:{userId}";
+
+    public Conversation Get(string channel, string userId) => _byUser.GetOrAdd(Key(channel, userId), _ => new Conversation());
+    public void Reset(string channel, string userId) => _byUser.TryRemove(Key(channel, userId), out _);
 
     /// <summary>Drops the oldest turns, cutting only where a plain user text message starts,
     /// so tool_use / tool_result pairs never get split.</summary>
@@ -79,5 +83,13 @@ public class AppointmentStore
     public IReadOnlyList<AppointmentRequest> All()
     {
         lock (_gate) return _items.OrderByDescending(a => a.CreatedAt).ToList();
+    }
+
+    /// <summary>Only the requests made from one conversation (used by the web simulator to show a visitor their own).</summary>
+    public IReadOnlyList<AppointmentRequest> ForUser(string channel, string userId)
+    {
+        lock (_gate)
+            return _items.Where(a => a.Channel == channel && a.UserId == userId)
+                .OrderByDescending(a => a.CreatedAt).ToList();
     }
 }

@@ -1,0 +1,21 @@
+# Keep secrets, patient data and local build output out of the Docker build context (and so out of the image).
+# Production settings come from environment variables (e.g. Gemini__ApiKey, WhatsApp__AppSecret), never files.
+appsettings.*.json
+!appsettings.json
+.env
+*.env
+data/
+state/
+bin/
+obj/
+Publish/
+build-temp/
+docs/
+.git/
+.gitignore
+.idea/
+.vs/
+.vscode/
+*.user
+Dockerfile
+.dockerignore

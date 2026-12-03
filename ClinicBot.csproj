@@ -7,5 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <None Update="knowledge\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Local settings files hold real API keys: never ship them in a published build. -->
+    <Content Update="appsettings.*.json" CopyToPublishDirectory="Never" />
   </ItemGroup>
 </Project>

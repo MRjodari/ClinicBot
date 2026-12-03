@@ -25,7 +25,8 @@ public class BotEngine
 
     public async Task<string> HandleAsync(string userId, string text, string channel, CancellationToken ct, string? contactName = null)
     {
-        var convo = _store.Get(userId);
+        var convo = _store.Get(channel, userId);
+        contactName = Pii.SanitizeName(contactName);
         await convo.Lock.WaitAsync(ct); // one turn at a time per patient (WhatsApp users often send 3 short messages in a row)
         try
         {
@@ -68,7 +69,7 @@ public class BotEngine
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "Bot turn failed for {User}", userId);
+            _log.LogError(ex, "Bot turn failed for {Channel} user {User}", channel, Pii.Mask(userId));
             // Remove the dangling user message so the next turn starts clean.
             if (convo.Messages.Count > 0 && convo.Messages[^1]?["role"]?.GetValue<string>() == "user")
                 convo.Messages.RemoveAt(convo.Messages.Count - 1);
@@ -145,14 +146,16 @@ public class BotEngine
                     PatientName: S("patient_name"), Phone: phone, Treatment: S("treatment"),
                     PreferredDates: S("preferred_dates"), Language: S("language"),
                     Country: S("country"), Notes: S("notes"), Status: "new"));
-                await NotifyStaffAsync($"🦷 New appointment request {a.Id}\n{a.PatientName} ({a.Country}, {a.Language})\n" +
-                                       $"Tel: {a.Phone}\nTreatment: {a.Treatment}\nWhen: {a.PreferredDates}\nNotes: {a.Notes}");
+                await NotifyStaffAsync($"new appointment request {a.Id} via {channel}",
+                    $"🦷 New appointment request {a.Id}\n{a.PatientName} ({a.Country}, {a.Language})\n" +
+                    $"Tel: {a.Phone}\nTreatment: {a.Treatment}\nWhen: {a.PreferredDates}\nNotes: {a.Notes}");
                 return $"Saved as request {a.Id}. The coordinator will confirm the exact time with the patient, usually within working hours.";
             }
             case "handoff_to_staff":
             {
                 convo.HandedOff = true;
-                await NotifyStaffAsync($"🙋 Handoff ({S("urgency")}) from {userId} via {channel}: {S("reason")}");
+                await NotifyStaffAsync($"handoff ({S("urgency")}) for {Pii.Mask(userId)} via {channel}",
+                    $"🙋 Handoff ({S("urgency")}) from {userId} via {channel}: {S("reason")}");
                 return "Staff notified. Tell the patient a coordinator will reply in this chat (urgent cases: give the phone number).";
             }
             default:
@@ -160,9 +163,11 @@ public class BotEngine
         }
     }
 
-    private async Task NotifyStaffAsync(string text)
+    /// <param name="logSummary">What goes into the log: no names, phone numbers or medical details.</param>
+    /// <param name="text">The full message for the coordinator's WhatsApp.</param>
+    private async Task NotifyStaffAsync(string logSummary, string text)
     {
-        _log.LogInformation("STAFF NOTIFY: {Text}", text);
+        _log.LogInformation("Staff notify: {Summary}", logSummary);
         // Free-form messages only reach the staff number inside a 24h window (staff must have messaged the bot number).
         // For production use an approved utility template instead.
         if (!string.IsNullOrEmpty(_opt.StaffNotifyNumber))

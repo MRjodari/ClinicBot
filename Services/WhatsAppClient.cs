@@ -14,12 +14,14 @@ public class WhatsAppClient
     private readonly HttpClient _http;
     private readonly WhatsAppOptions _opt;
     private readonly ILogger<WhatsAppClient> _log;
+    private readonly bool _isDevelopment;
 
-    public WhatsAppClient(HttpClient http, IOptions<WhatsAppOptions> opt, ILogger<WhatsAppClient> log)
+    public WhatsAppClient(HttpClient http, IOptions<WhatsAppOptions> opt, ILogger<WhatsAppClient> log, IHostEnvironment env)
     {
         _http = http;
         _opt = opt.Value;
         _log = log;
+        _isDevelopment = env.IsDevelopment();
         _http.BaseAddress = new Uri($"https://graph.facebook.com/{_opt.GraphVersion}/");
     }
 
@@ -27,7 +29,14 @@ public class WhatsAppClient
 
     public bool IsSignatureValid(string rawBody, string header)
     {
-        if (string.IsNullOrEmpty(_opt.AppSecret)) return true; // local testing only
+        if (string.IsNullOrEmpty(_opt.AppSecret))
+        {
+            // Fail closed: without the app secret anyone could post fake patient messages to the webhook.
+            // Only allowed in Development, for local testing with curl.
+            if (_isDevelopment) return true;
+            _log.LogError("Rejected webhook POST: WhatsApp:AppSecret is not configured.");
+            return false;
+        }
         if (string.IsNullOrEmpty(header) || !header.StartsWith("sha256=")) return false;
         using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_opt.AppSecret));
         var expected = "sha256=" + Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(rawBody))).ToLowerInvariant();
@@ -66,7 +75,12 @@ public class WhatsAppClient
 
     public async Task SendTextAsync(string to, string body)
     {
-        if (!IsConfigured) { _log.LogWarning("WhatsApp not configured; would send to {To}: {Body}", to, body); return; }
+        if (!IsConfigured)
+        {
+            _log.LogWarning("WhatsApp not configured; dropped a {Length}-char message to {To}", body.Length, Pii.Mask(to));
+            _log.LogDebug("Dropped message body: {Body}", body);
+            return;
+        }
         // WhatsApp text limit is 4096 chars.
         if (body.Length > 4000) body = body[..4000];
         await PostAsync(new JsonObject

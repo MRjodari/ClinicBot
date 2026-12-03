@@ -4,6 +4,11 @@ data/
 *.user
 .vs/
 appsettings.Development.json
+# Any local settings file (any casing; may hold API keys). Only the key-free appsettings.json is committed.
+appsettings.*.json
+!appsettings.json
+.env
+*.env
 
 Publish/
 
