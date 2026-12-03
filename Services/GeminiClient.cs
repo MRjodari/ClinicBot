@@ -32,7 +32,8 @@ public class GeminiClient : ILlmClient
         _http.Timeout = TimeSpan.FromSeconds(60);
     }
 
-    public async Task<JsonObject> CreateMessageAsync(JsonArray systemBlocks, JsonArray messages, JsonArray tools, CancellationToken ct)
+    public async Task<JsonObject> CreateMessageAsync(JsonArray systemBlocks, JsonArray messages, JsonArray tools, CancellationToken ct,
+        bool allowToolUse = true)
     {
         if (string.IsNullOrWhiteSpace(_opt.ApiKey))
             throw new InvalidOperationException("Gemini:ApiKey is not configured (set env var Gemini__ApiKey).");
@@ -47,7 +48,15 @@ public class GeminiClient : ILlmClient
             ["generationConfig"] = new JsonObject { ["maxOutputTokens"] = _opt.MaxTokens }
         };
         var geminiTools = BuildTools(tools);
-        if (geminiTools is not null) body["tools"] = geminiTools;
+        if (geminiTools is not null)
+        {
+            body["tools"] = geminiTools;
+            if (!allowToolUse)
+                body["toolConfig"] = new JsonObject
+                {
+                    ["functionCallingConfig"] = new JsonObject { ["mode"] = "NONE" }
+                };
+        }
 
         using var req = new HttpRequestMessage(HttpMethod.Post, $"models/{_opt.Model}:generateContent")
         {

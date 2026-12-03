@@ -27,6 +27,11 @@ builder.Services.AddSingleton<KnowledgeBase>();
 builder.Services.AddSingleton<ConversationStore>();
 builder.Services.AddSingleton<AppointmentStore>();
 builder.Services.AddSingleton<BotEngine>();
+builder.Services.AddSingleton<WhatsAppInbox>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<WhatsAppInbox>());
+// On shutdown, give queued WhatsApp replies time to finish (each LLM call can take up to 60 s).
+// Docker must allow as long: `docker stop -t 90` or compose `stop_grace_period: 90s`.
+builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(90));
 
 var security = builder.Configuration.GetSection("Security").Get<SecurityOptions>() ?? new SecurityOptions();
 var simulatorEnabled = security.EnableWebSimulator ?? builder.Environment.IsDevelopment();
@@ -110,8 +115,8 @@ app.MapGet("/webhook", (HttpRequest r, IOptions<WhatsAppOptions> opt) =>
         : Results.StatusCode(403);
 });
 
-// Incoming messages. Meta expects a fast 200, so the bot runs in the background.
-app.MapPost("/webhook", async (HttpRequest r, WhatsAppClient wa, BotEngine bot, ILogger<Program> log) =>
+// Incoming messages. Meta expects a fast 200, so they are queued and answered in the background (WhatsAppInbox).
+app.MapPost("/webhook", async (HttpRequest r, WhatsAppClient wa, WhatsAppInbox inbox, ILogger<Program> log) =>
 {
     using var reader = new StreamReader(r.Body);
     var raw = await reader.ReadToEndAsync();
@@ -119,24 +124,23 @@ app.MapPost("/webhook", async (HttpRequest r, WhatsAppClient wa, BotEngine bot, 
     if (!wa.IsSignatureValid(raw, r.Headers["X-Hub-Signature-256"].ToString()))
         return Results.StatusCode(401);
 
-    foreach (var msg in WhatsAppClient.ParseIncoming(raw))
+    List<IncomingMessage> messages;
+    try
     {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await wa.MarkReadAsync(msg.MessageId);
-                var reply = await bot.HandleAsync(msg.From, msg.Text, channel: "whatsapp", CancellationToken.None,
-                    contactName: msg.ProfileName);
-                await wa.SendTextAsync(msg.From, reply);
-            }
-            catch (Exception ex)
-            {
-                log.LogError(ex, "Failed to handle WhatsApp message from {From}", Pii.Mask(msg.From));
-            }
-        });
+        messages = WhatsAppClient.ParseIncoming(raw).ToList();
     }
-    return Results.Ok();
+    catch (Exception ex)
+    {
+        log.LogError(ex, "Could not parse a signed webhook payload");
+        return Results.BadRequest();
+    }
+
+    var allTaken = true;
+    foreach (var msg in messages)
+        if (inbox.TryEnqueue(msg) == WhatsAppInbox.EnqueueResult.Unavailable) allTaken = false;
+
+    // 503 makes Meta re-deliver the payload later; messages already queued are then skipped as duplicates.
+    return allTaken ? Results.Ok() : Results.StatusCode(503);
 });
 
 app.Run();

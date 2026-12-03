@@ -13,5 +13,8 @@ namespace ClinicBot.Services;
 /// </summary>
 public interface ILlmClient
 {
-    Task<JsonObject> CreateMessageAsync(JsonArray systemBlocks, JsonArray messages, JsonArray tools, CancellationToken ct);
+    /// <param name="allowToolUse">False forces a plain text answer. The tools are still sent, because the history
+    /// may contain earlier tool calls that the provider needs their definitions for.</param>
+    Task<JsonObject> CreateMessageAsync(JsonArray systemBlocks, JsonArray messages, JsonArray tools, CancellationToken ct,
+        bool allowToolUse = true);
 }

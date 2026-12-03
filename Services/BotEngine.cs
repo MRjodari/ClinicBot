@@ -28,17 +28,27 @@ public class BotEngine
         var convo = _store.Get(channel, userId);
         contactName = Pii.SanitizeName(contactName);
         await convo.Lock.WaitAsync(ct); // one turn at a time per patient (WhatsApp users often send 3 short messages in a row)
+
+        // History rollback points for this turn (see the catch block).
+        var turnStart = -1;      // index of this turn's user message
+        var lastValidEnd = -1;   // history length at the last point where every tool_use had its tool_result
+        var toolsRan = false;
         try
         {
             convo.Messages.Add(new JsonObject { ["role"] = "user", ["content"] = text });
             _store.Trim(convo);
+            turnStart = convo.Messages.Count - 1;
+            lastValidEnd = convo.Messages.Count;
 
             var system = BuildSystem(text, channel, contactName, convo.HandedOff);
             var reply = new StringBuilder();
 
-            for (var step = 0; step < 4; step++)
+            for (var step = 0; step < MaxSteps; step++)
             {
-                var res = await _llm.CreateMessageAsync(system, convo.Messages, Tools, ct);
+                // The last step may not call tools, so the patient always gets a written answer
+                // (before, a model still calling tools on the last step left the patient with only "🙏").
+                var allowTools = step < MaxSteps - 1;
+                var res = await _llm.CreateMessageAsync(system, convo.Messages, Tools, ct, allowTools);
                 var content = res["content"]!.AsArray();
                 convo.Messages.Add(new JsonObject { ["role"] = "assistant", ["content"] = content.DeepClone() });
 
@@ -46,21 +56,38 @@ public class BotEngine
                     if (block?["type"]?.GetValue<string>() == "text")
                         reply.Append(block["text"]!.GetValue<string>());
 
-                if (res["stop_reason"]?.GetValue<string>() != "tool_use") break;
+                if (res["stop_reason"]?.GetValue<string>() != "tool_use")
+                {
+                    lastValidEnd = convo.Messages.Count;
+                    break;
+                }
 
+                // Every tool_use must get a tool_result (or the provider rejects the history), so tool errors
+                // become an error result instead of an exception.
                 var results = new JsonArray();
                 foreach (var block in content.Where(b => b?["type"]?.GetValue<string>() == "tool_use"))
                 {
-                    var output = await RunToolAsync(block!["name"]!.GetValue<string>(), block["input"]!.AsObject(),
-                        userId, channel, convo);
+                    string output;
+                    try
+                    {
+                        output = await RunToolAsync(block!["name"]!.GetValue<string>(),
+                            block["input"] as JsonObject ?? new JsonObject(), userId, channel, convo);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log.LogError(ex, "Tool {Tool} failed for {Channel} user {User}", block?["name"], channel, Pii.Mask(userId));
+                        output = "Error: this action failed. Do not tell the patient it succeeded; offer handoff_to_staff instead.";
+                    }
+                    toolsRan = true;
                     results.Add(new JsonObject
                     {
                         ["type"] = "tool_result",
-                        ["tool_use_id"] = block["id"]!.GetValue<string>(),
+                        ["tool_use_id"] = block!["id"]!.GetValue<string>(),
                         ["content"] = output
                     });
                 }
                 convo.Messages.Add(new JsonObject { ["role"] = "user", ["content"] = results });
+                lastValidEnd = convo.Messages.Count;
                 reply.Clear(); // keep only the text written after the tools ran
             }
 
@@ -70,16 +97,36 @@ public class BotEngine
         catch (Exception ex)
         {
             _log.LogError(ex, "Bot turn failed for {Channel} user {User}", channel, Pii.Mask(userId));
-            // Remove the dangling user message so the next turn starts clean.
-            if (convo.Messages.Count > 0 && convo.Messages[^1]?["role"]?.GetValue<string>() == "user")
-                convo.Messages.RemoveAt(convo.Messages.Count - 1);
-            return "Sorry, I'm having a technical problem. Our team will get back to you shortly. / " +
-                   "Teknik bir sorun yaşıyorum, ekibimiz en kısa sürede size dönüş yapacak.";
+            RollBackFailedTurn(convo, turnStart, lastValidEnd, toolsRan);
+            return TechnicalProblemReply;
         }
         finally
         {
             convo.Lock.Release();
         }
+    }
+
+    private const int MaxSteps = 4;
+
+    private const string TechnicalProblemReply =
+        "Sorry, I'm having a technical problem. Our team will get back to you shortly. / " +
+        "Teknik bir sorun yaşıyorum, ekibimiz en kısa sürede size dönüş yapacak.";
+
+    /// <summary>
+    /// Leaves the history valid after a failed turn, so the patient's next message works.
+    /// - No tool ran: drop the whole turn, including the patient's message (nothing happened).
+    /// - A tool ran (an appointment may be saved, staff may be notified): keep the history up to the last
+    ///   complete tool_use/tool_result pair, so the model knows it happened and doesn't book twice, then add the
+    ///   apology the patient actually received. Never leave a tool_use without its tool_result: providers reject that
+    ///   history, which used to break the conversation until a restart.
+    /// </summary>
+    private static void RollBackFailedTurn(Conversation convo, int turnStart, int lastValidEnd, bool toolsRan)
+    {
+        if (turnStart < 0) return; // failed before this turn changed the history
+        var keep = toolsRan ? lastValidEnd : turnStart;
+        while (convo.Messages.Count > keep) convo.Messages.RemoveAt(convo.Messages.Count - 1);
+        if (toolsRan)
+            convo.Messages.Add(new JsonObject { ["role"] = "assistant", ["content"] = TechnicalProblemReply });
     }
 
     private JsonArray BuildSystem(string query, string channel, string? contactName, bool handedOff)
@@ -170,8 +217,16 @@ public class BotEngine
         _log.LogInformation("Staff notify: {Summary}", logSummary);
         // Free-form messages only reach the staff number inside a 24h window (staff must have messaged the bot number).
         // For production use an approved utility template instead.
-        if (!string.IsNullOrEmpty(_opt.StaffNotifyNumber))
+        if (string.IsNullOrEmpty(_opt.StaffNotifyNumber)) return;
+        try
+        {
             await _wa.SendTextAsync(_opt.StaffNotifyNumber, text);
+        }
+        catch (Exception ex)
+        {
+            // The request is already saved; a failed ping must not make the tool report failure to the patient.
+            _log.LogError(ex, "Staff notification failed: {Summary}", logSummary);
+        }
     }
 
     private static readonly JsonArray Tools = new()

@@ -18,7 +18,8 @@ public class ClaudeClient : ILlmClient
     }
 
     /// <param name="systemBlocks">System prompt blocks; mark the large static one cacheable.</param>
-    public async Task<JsonObject> CreateMessageAsync(JsonArray systemBlocks, JsonArray messages, JsonArray tools, CancellationToken ct)
+    public async Task<JsonObject> CreateMessageAsync(JsonArray systemBlocks, JsonArray messages, JsonArray tools, CancellationToken ct,
+        bool allowToolUse = true)
     {
         if (string.IsNullOrWhiteSpace(_opt.ApiKey))
             throw new InvalidOperationException("Claude:ApiKey is not configured (set env var Claude__ApiKey).");
@@ -31,6 +32,7 @@ public class ClaudeClient : ILlmClient
             ["messages"] = messages.DeepClone(),
             ["tools"] = tools.DeepClone(),
         };
+        if (!allowToolUse) body["tool_choice"] = new JsonObject { ["type"] = "none" };
 
         using var req = new HttpRequestMessage(HttpMethod.Post, "v1/messages")
         {
