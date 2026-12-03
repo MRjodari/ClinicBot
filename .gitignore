@@ -18,6 +18,6 @@ build-temp/
 .idea/
 /.idea
 
-# Ignore Guidelines
-docs/
-/docs
+
+# Private notes and documentation: never committed, never pushed.
+.private/

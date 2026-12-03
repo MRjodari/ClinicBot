@@ -11,6 +11,7 @@ obj/
 Publish/
 build-temp/
 docs/
+.private/
 .git/
 .gitignore
 .idea/
